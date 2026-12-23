@@ -32,13 +32,19 @@
 # Safe to run twice: a second run against a PR already merged at the same head
 # sha, with this gate's own record on disk, exits 0 and merges nothing.
 #
-# Env: LAND_GH   the gh binary (default: gh). Fixtures point it at a stub, so
-#                the git-side checks stay real while the API is faked.
+# Env: LAND_GH      the gh binary (default: gh). Fixtures point it at a stub, so
+#                   the git-side checks stay real while the API is faked.
+#      LAND_CHECK_CONTEXT  the required status check that carries the declared
+#                   check (default: check-kit, this repo's workflow job name).
 
 set -uo pipefail
 
 RUN_RECORD_OPEN='```run-record'
 DECLARED_CHECK="npm test --silent"
+# The required status check whose run *is* the declared check. A base branch can
+# require several contexts; a green lint job must not authorize a merge that
+# never ran the declared check. Override per repo (the workflow's job name).
+CHECK_CONTEXT="${LAND_CHECK_CONTEXT:-check-kit}"
 
 usage() {
   cat <<'USAGE'
@@ -252,7 +258,7 @@ echo "land: check definition matches origin/$BASE_BRANCH"
 # A private repo on this plan has no hosted runs and no protection, so there the
 # local run below stays the only evidence there is. Every run says which of the
 # two it is relying on, so "the check is green" is never ambiguous about who ran
-# it.
+# it -- and "unavailable" is never reported as either green or red.
 NWO=$("$GH_BIN" repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null) || NWO=""
 REQUIRED_CONTEXTS=""
 SERVER_AUTHORITY=0
@@ -269,20 +275,44 @@ for context in rules.get("contexts") or []:
 ' 2>/dev/null) || REQUIRED_CONTEXTS=""
 fi
 
+# How many steps an Actions job actually executed. The REST check-run object
+# carries no `steps` array, so a failure cannot be told apart from a job that
+# never started by looking at the check run alone; the jobs API can.
+#   0 = it ran something, 2 = no step ever ran, 1 = could not tell
+job_steps_ran() {  # <details_url> <job name>
+  local run_id jobs
+  run_id=$(printf '%s' "$1" | sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p')
+  [ -n "$run_id" ] || return 1
+  jobs=$("$GH_BIN" api "repos/$NWO/actions/runs/$run_id/jobs?per_page=100" 2>/dev/null) || return 1
+  printf '%s' "$jobs" | python3 -c '
+import json, sys
+name = sys.argv[1]
+try:
+    jobs = json.load(sys.stdin).get("jobs") or []
+except Exception:
+    sys.exit(1)
+named = [job for job in jobs if not name or job.get("name") == name]
+if not named:
+    sys.exit(1)
+sys.exit(0 if any(job.get("steps") for job in named) else 2)
+' "$2" 2>/dev/null
+}
+
 if [ -n "$REQUIRED_CONTEXTS" ]; then
-  CHECKS=$("$GH_BIN" api "repos/$NWO/commits/$HEAD_SHA/check-runs?per_page=100" 2>/dev/null) || CHECKS=""
+  # An API error here is not "no run": it is the gate failing to read the thing
+  # it is about to trust, so it refuses rather than degrade into a merge.
+  CHECKS=$("$GH_BIN" api "repos/$NWO/commits/$HEAD_SHA/check-runs?per_page=100" 2>/dev/null) \
+    || refuse "cannot read the check runs at $HEAD_SHA from $NWO, and $BASE_BRANCH requires them"
+
   ALL_GREEN=1
   UNAVAILABLE=""
-  if [ -z "$CHECKS" ]; then
-    ALL_GREEN=0
-    UNAVAILABLE="the check runs at $HEAD_SHA could not be read"
-  else
-    while IFS= read -r context; do
-      [ -n "$context" ] || continue
-      # <status> <TAB> <conclusion> <TAB> <how many steps actually ran>. A run
-      # for another sha is not this sha's run; a run with no steps never executed
-      # anything, which is not the same thing as failing.
-      verdict=$(printf '%s' "$CHECKS" | python3 -c '
+  declared_seen=0
+  while IFS= read -r context; do
+    [ -n "$context" ] || continue
+    [ "$context" = "$CHECK_CONTEXT" ] && declared_seen=1
+    # <status> <TAB> <conclusion> <TAB> <details_url>. A run for another sha is
+    # not this sha's run.
+    verdict=$(printf '%s' "$CHECKS" | python3 -c '
 import json, sys
 name, head = sys.argv[1], sys.argv[2]
 try:
@@ -294,32 +324,52 @@ for run in runs:
         continue
     if run.get("head_sha") and run.get("head_sha") != head:
         continue
-    print("%s\t%s\t%d" % (run.get("status") or "", run.get("conclusion") or "",
-                           len(run.get("steps") or [])))
+    print("%s\t%s\t%s" % (run.get("status") or "", run.get("conclusion") or "",
+                           run.get("details_url") or ""))
 ' "$context" "$HEAD_SHA" 2>/dev/null | tail -n 1)
-      case "$verdict" in
-        "")
-          ALL_GREEN=0
-          UNAVAILABLE="${UNAVAILABLE:+$UNAVAILABLE; }no run for '$context' at $HEAD_SHA" ;;
-        *$'\t'success$'\t'*)
-          echo "land: hosted check '$context' green at $HEAD_SHA (required by $BASE_BRANCH protection)" ;;
-        *$'\t'*$'\t'0)
-          # The job never ran: a billing lock, a cancelled queue entry, a run
-          # still waiting for a runner. That says nothing about this tree, so it
-          # cannot be read as green and it cannot be read as red.
-          ALL_GREEN=0
-          UNAVAILABLE="${UNAVAILABLE:+$UNAVAILABLE; }'$context' produced no result at $HEAD_SHA (status '${verdict%%$'\t'*}', no steps ran)" ;;
-        *)
-          # It ran, and it did not pass. Full stop: no local run overrides a
-          # hosted verdict on the same sha.
-          exec_conclusion=${verdict#*$'\t'}
-          exec_conclusion=${exec_conclusion%%$'\t'*}
-          refuse "required check '$context' concluded '$exec_conclusion' at $HEAD_SHA after running; not success" ;;
+    status=""; conclusion=""; details=""
+    if [ -n "$verdict" ]; then
+      status=${verdict%%$'\t'*}
+      rest=${verdict#*$'\t'}
+      conclusion=${rest%%$'\t'*}
+      details=${rest#*$'\t'}
+    fi
+    if [ -z "$verdict" ]; then
+      ALL_GREEN=0
+      UNAVAILABLE="${UNAVAILABLE:+$UNAVAILABLE; }no run for '$context' at $HEAD_SHA"
+    elif [ "$status" = "completed" ] && [ "$conclusion" = "success" ]; then
+      echo "land: hosted check '$context' green at $HEAD_SHA (required by $BASE_BRANCH protection)"
+    elif [ "$status" = "completed" ] && [ -n "$conclusion" ]; then
+      # It finished and it did not pass. Whether that is a verdict on this tree
+      # depends on whether anything ran: a job that never started (a billing
+      # lock, a run cancelled before a runner picked it up) is silence, not a
+      # red check. On any doubt this refuses rather than guessing.
+      steps_state=0
+      job_steps_ran "$details" "$context" || steps_state=$?
+      case "$steps_state" in
+        0) refuse "required check '$context' concluded '$conclusion' at $HEAD_SHA after running; not success" ;;
+        2) ALL_GREEN=0
+           UNAVAILABLE="${UNAVAILABLE:+$UNAVAILABLE; }'$context' never started (conclusion '$conclusion', no steps ran)" ;;
+        *) refuse "required check '$context' concluded '$conclusion' at $HEAD_SHA and this gate cannot tell whether it ran; refusing rather than guessing" ;;
       esac
-    done <<EOF
+    else
+      ALL_GREEN=0
+      UNAVAILABLE="${UNAVAILABLE:+$UNAVAILABLE; }'$context' has no result yet (status '${status:-unknown}')"
+    fi
+  done <<EOF
 $REQUIRED_CONTEXTS
 EOF
+
+  # A green run of some other required check is not an attestation of the
+  # declared check: if this repo's check is not among the required contexts,
+  # nothing hosted has run `npm test` for this PR.
+  # A configuration error, not a degraded run: the base branch protects itself
+  # with checks that are not this repo's declared check, so a green required
+  # context would say nothing about `npm test`. Say so instead of merging.
+  if [ "$declared_seen" = "0" ]; then
+    refuse "the declared check '$CHECK_CONTEXT' is not among the required status checks on $BASE_BRANCH ($(printf '%s' "$REQUIRED_CONTEXTS" | tr '\n' ' ')); protection is not gating this check (set LAND_CHECK_CONTEXT if the job is named differently)"
   fi
+
   if [ "$ALL_GREEN" = "1" ]; then
     SERVER_AUTHORITY=1
   else
@@ -490,9 +540,9 @@ mkdir -p "$RUNS"
   echo "- **started / finished:** $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "- **branch / PR:** \`$HEAD_REF\` -> \`$BASE_BRANCH\`, PR #$PR"
   if [ "$SERVER_AUTHORITY" = "1" ]; then
-    echo "- **checks:** \`$DECLARED_CHECK\` at $HEAD_SHA, run by the hosted workflow"
-    echo "  on $NWO because $BASE_BRANCH requires it; this gate read that conclusion"
-    echo "  instead of re-running the check. Run tail:"
+    echo "- **checks:** the hosted check \`$CHECK_CONTEXT\` at $HEAD_SHA on $NWO"
+    echo "  (the required check on $BASE_BRANCH that runs \`$DECLARED_CHECK\`). This"
+    echo "  gate read its conclusion and did not run the check. Run detail:"
   elif [ -n "${FALLBACK_REASON:-}" ]; then
     echo "- **checks:** \`$DECLARED_CHECK\` at $HEAD_SHA, run by this script in a"
     echo "  worktree detached at that sha, because the hosted check could not attest"

@@ -289,6 +289,11 @@ if [ "$1" = "api" ]; then
       if [ -n "${STUB_CHECKS:-}" ]; then printf '%s\n' "$STUB_CHECKS"
       else printf '{"total_count":0,"check_runs":[]}\n'; fi
       exit 0 ;;
+    */actions/runs/*/jobs*)
+      if [ -n "${STUB_JOBS_UNREADABLE:-}" ]; then echo "gh: HTTP 500" >&2; exit 1; fi
+      if [ -n "${STUB_JOBS:-}" ]; then printf '%s\n' "$STUB_JOBS"
+      else printf '{"total_count":1,"jobs":[{"name":"check-kit","conclusion":"failure","steps":[{"number":1}]}]}\n'; fi
+      exit 0 ;;
   esac
 fi
 echo "stub gh: unsupported: $*" >&2
@@ -301,6 +306,7 @@ land() {
       STUB_STATE="${LAND_STUB_STATE:-OPEN}" STUB_MERGE_LOG="$GATE/merge.log" \
       STUB_NWO="${STUB_NWO:-tazwarmahtab/fixture}" \
       STUB_PROTECTION="${STUB_PROTECTION:-}" STUB_CHECKS="${STUB_CHECKS:-}" \
+      STUB_JOBS="${STUB_JOBS:-}" STUB_JOBS_UNREADABLE="${STUB_JOBS_UNREADABLE:-}" \
       LAND_GH="$GATE/gh" bash "$LAND" "$@" )
 }
 
@@ -309,11 +315,19 @@ land() {
 # read it instead of spending a local run. The canary in the fixture's check
 # records which one happened.
 PROTECTED='{"required_status_checks":{"contexts":["check-kit"],"strict":true},"enforce_admins":{"enabled":true}}'
-server_checks() {  # <conclusion> [steps-ran: 0|1] [name] [sha]
-  local steps='[]'
-  [ "${2:-1}" != "0" ] && steps='[{"number":1,"name":"run","status":"completed","conclusion":"success"}]'
-  printf '{"total_count":1,"check_runs":[{"name":"%s","status":"completed","conclusion":"%s","head_sha":"%s","steps":%s}]}' \
-    "${3:-check-kit}" "$1" "${4:-$(land_git rev-parse HEAD)}" "$steps"
+# The live check-runs object carries no `steps` array; the steps live behind the
+# details_url in the Actions jobs API. These fixtures emit exactly that shape, so
+# a guard that reads the wrong endpoint fails here instead of passing.
+server_checks() {  # <conclusion> [name] [sha]
+  printf '{"total_count":1,"check_runs":[{"name":"%s","status":"completed","conclusion":"%s","head_sha":"%s","details_url":"https://github.com/tazwarmahtab/fixture/actions/runs/4242/job/7"}]}' \
+    "${2:-check-kit}" "$1" "${3:-$(land_git rev-parse HEAD)}"
+}
+server_jobs_ran() {  # 1 = the job executed steps, 0 = it never ran one
+  if [ "${1:-1}" = "0" ]; then
+    printf '{"total_count":1,"jobs":[{"name":"check-kit","conclusion":"failure","steps":[]}]}'
+  else
+    printf '{"total_count":1,"jobs":[{"name":"check-kit","conclusion":"failure","steps":[{"number":1,"name":"Run declared checks","status":"completed","conclusion":"failure"}]}]}'
+  fi
 }
 
 land_refuses() {  # <fixture> <reason fragment> [land args...]
@@ -414,14 +428,32 @@ printf '%s\n' "$out" | grep -q -- "--match-head-commit $CLEAN_HEAD --merge" \
 [ ! -f "$GATE/local-ran" ] \
   || { echo "FAIL land[server-green]: re-ran the check locally instead of reading the hosted run"; fail=1; }
 
-STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks failure)" \
-  land_refuses server-red "concluded 'failure'" 7 --dry-run
+# It ran and it failed: refusal, and no local run may stand in for that verdict.
+STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks failure)" STUB_JOBS="$(server_jobs_ran 1)" \
+  land_refuses server-red "after running" 7 --dry-run
+
+# Same conclusion, but the job never executed a step (a billing lock, a run
+# cancelled before a runner picked it up): that is silence, not a verdict, so the
+# local run attests and says why.
+rm -f "$GATE/local-ran"
+out=$(STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks failure)" STUB_JOBS="$(server_jobs_ran 0)" \
+  land 7 --dry-run 2>&1) \
+  || { echo "FAIL land[server-never-started]: refused a run that never started: $(printf '%s' "$out" | tail -n 1)"; fail=1; }
+[ -f "$GATE/local-ran" ] \
+  || { echo "FAIL land[server-never-started]: no local attestation after an unstarted hosted run"; fail=1; }
+printf '%s\n' "$out" | grep -q 'never started' \
+  || { echo "FAIL land[server-never-started]: the fallback did not name the unstarted job"; fail=1; }
+
+# A failure this gate cannot investigate is not an invitation to run the check
+# locally and merge: refuse rather than guess.
+STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks failure)" STUB_JOBS_UNREADABLE=1 \
+  land_refuses server-red-unknown "cannot tell whether it ran" 7 --dry-run
 
 # A run that exists but belongs to another sha is not this sha's run: the gate
 # must fall back to the local run rather than read it as green.
 ZERO_SHA=0000000000000000000000000000000000000000
 rm -f "$GATE/local-ran"
-out=$(STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks success 1 check-kit "$ZERO_SHA")" \
+out=$(STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks success check-kit "$ZERO_SHA")" \
   land 7 --dry-run 2>&1) \
   || { echo "FAIL land[server-stale-sha]: refused instead of falling back: $(printf '%s' "$out" | tail -n 1)"; fail=1; }
 printf '%s\n' "$out" | grep -q 'cannot attest' \
@@ -437,16 +469,13 @@ out=$(STUB_PROTECTION="$PROTECTED" STUB_CHECKS='{"total_count":0,"check_runs":[]
 [ -f "$GATE/local-ran" ] \
   || { echo "FAIL land[server-no-run]: no hosted run, and no local run either"; fail=1; }
 printf '%s\n' "$out" | grep -q 'no run for' \
-  || { echo "FAIL land[server-no-run]: the refusal-ish message did not name the missing run"; fail=1; }
+  || { echo "FAIL land[server-no-run]: the fallback did not name the missing run"; fail=1; }
 
-# A job that never started is not a failing test. This is the billing-lock shape:
-# status completed, conclusion failure, zero steps -- and the local run must
-# carry the merge, not a red hosted verdict.
-rm -f "$GATE/local-ran"
-out=$(STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks failure 0)" land 7 --dry-run 2>&1) \
-  || { echo "FAIL land[server-never-started]: a job that never started was treated as a red check: $(printf '%s' "$out" | tail -n 1)"; fail=1; }
-[ -f "$GATE/local-ran" ] \
-  || { echo "FAIL land[server-never-started]: no local attestation after an unstarted hosted run"; fail=1; }
+# Protection that requires some *other* job: its green run says nothing about
+# `npm test`, so the gate must refuse rather than merge behind the declared check.
+LINT_ONLY='{"required_status_checks":{"contexts":["lint"],"strict":true},"enforce_admins":{"enabled":true}}'
+STUB_PROTECTION="$LINT_ONLY" STUB_CHECKS="$(server_checks success lint)" \
+  land_refuses server-wrong-context "not among the required status checks" 7 --dry-run
 
 rm -f "$GATE/local-ran"
 land 7 >/dev/null 2>&1 || { echo "FAIL land[merge-command]: a landable PR was refused"; fail=1; }
@@ -577,6 +606,16 @@ if [ -f scripts/export-public.sh ]; then
   { [ -f package.json ] && [ -f scripts/export-public.sh ]; } \
     || { echo "FAIL export[out-guard]: the working copy was emptied"; fail=1; }
 
+  # The published tree must pass its own check *inside a git checkout*, which is
+  # what a clone and the CI workspace are. Without this, a rule that rejects
+  # .git is invisible here: the staged tree is checked before it is a repo.
+  git -C "$tmp/exp/out" init -q 2>/dev/null || true
+  got=0
+  ( cd "$tmp/exp/out" && bash scripts/check-kit.sh ) > "$tmp/exp/published.log" 2>&1 || got=$?
+  [ "$got" -eq 0 ] \
+    || { echo "FAIL export[published-check]: the published layout fails its own check in a checkout:"; grep '^FAIL' "$tmp/exp/published.log" | head -n 3; fail=1; }
+  rm -rf "$tmp/exp/out/.git"
+
   # A private name anywhere in the tree stops the export before it stages. The
   # probe is assembled from parts because this file is published too: the test
   # data must not be the token the export refuses.
@@ -592,7 +631,10 @@ else
   # A published tree has a fixed shape, so its guard is an allowlist: anything
   # outside the method is a leak by definition, whatever it happens to contain.
   allowed_root=" .githooks .github PLAYBOOK.md README.md coding.md factory factory.md kit package.json scripts "
-  for entry in $(ls -A); do
+  # .git is not a leak: every clone and every actions/checkout workspace has one,
+  # and failing a tree for containing its own repository would make this check
+  # permanently red exactly where it is supposed to protect.
+  for entry in $(ls -A | grep -vx '.git'); do
     case "$allowed_root" in *" $entry "*) ;; *) echo "FAIL public: $entry is not part of the published method"; fail=1 ;; esac
   done
   allowed_factory=" README.md bin prompts runs specs tickets "
