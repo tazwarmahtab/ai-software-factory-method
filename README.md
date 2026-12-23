@@ -60,5 +60,13 @@ keeps that honest until a sustained run says otherwise.
 
 ## License
 
-No license file yet — copyright reserved until one is chosen. The course text
-is published free at <https://ai-software-factory.fullist.dev>.
+Split, so it is clear what you may do with the course versus the code:
+
+- **Code — MIT** ([`LICENSE`](LICENSE)): `kit/`, `scripts/`, `factory/bin/`, and
+  the workflows. Use it, change it, ship it.
+- **Course text and docs — CC BY 4.0** ([`LICENSE-CONTENT`](LICENSE-CONTENT)):
+  `coding.md`, `PLAYBOOK.md`, `factory.md`, and the prose in `kit/`. Share and
+  adapt freely, including commercially, with attribution.
+
+Attribution: "AI Software Factory" by Tazwar Mahtab,
+<https://ai-software-factory.fullist.dev>.

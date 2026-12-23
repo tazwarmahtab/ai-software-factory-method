@@ -191,23 +191,11 @@ git init && git add -A && git commit -m "chore: software factory playbook"
   declares no check; `kit/loop.sh` caps at 3 iterations by default and refuses
   `0`. `scripts/check-kit.sh` asserts every one of these behaviors, so a regression
   fails the gate rather than passing silently.
-- **The site track is PARKED, not queued** (2026-12-23). `SPEC.md` and the live
-  audit are finished work with nowhere to land: the site's source repo does not
-  exist in this account, so there is no file to change. Nothing in the track is
-  scheduled, and it should not be picked up as unblocked work. It unblocks on one
-  owner action and no other: **provide the site repo path or URL**. Until then
-  `SPEC.md`'s Task 0 cannot start, and its header says so.
-  Why we believe the source is missing — re-searched 2026-12-10 across local
-  project trees and GitHub code search for the domain: no
-  Next.js site repo found; the only code hit, `hdoria/fabrica-de-software-ia`, is
-  an Astro translation fork (`astro.config.mjs`), rejected because the live site
-  serves Next.js (`__next_f` markers, re-verified 2026-12-10).
-  Why the analysis is kept rather than deleted — it passed three Codex gates
-  (38 → 80 → 100/100) and carries measured baselines (2026-12-09): Lighthouse
-  Perf 40 / A11y 97 / BP 100 / SEO 100, TBT 20.0 s; 279/279 live buttons
-  click-clean. When the repo surfaces, the work resumes from those numbers
-  instead of re-auditing. The record for this project is kept in the private
-  working copy.
+- **Parked is a state, not a queue item.** When a spec's precondition cannot
+  be met — the source repo does not exist, the owner action has not happened —
+  the track is marked parked in writing, with the one action that would unblock
+  it, and it stops appearing as work. A parked track's audit is kept with the
+  project's record, not in the method: the method keeps the rule it taught.
 - Closed 2026-12-09: this folder is now a git repo (root commit `7cb7010`);
   superpowers (15) + Matt Pocock (38) skills registered in OpenCode;
   `~/CLAUDE.md` symlink repaired; Sandcastle proposed as default runner —
@@ -218,20 +206,16 @@ git init && git add -A && git commit -m "chore: software factory playbook"
   the earlier `POLICY_SOURCE_UNAVAILABLE` (no `origin/main`) note is stale:
   declared checks live in `package.json` → `scripts/check-kit.sh`.
   GitHub Actions workflow added (`.github/workflows/check-kit.yml`, on
-  `master`/`main`) but **not yet green**: every push run so far
-  (`48401428692`, `48401870131`, `48402237589`, `48495493598`, plus probe
-  `48401972253` on a since-deleted branch) failed at startup
-  (`startup_failure`, no jobs created)
+  `master`/`main`) but **not yet green**: every push run so far failed at
+  startup (`startup_failure`, no jobs created)
   despite locally valid YAML — including a minimal echo-only probe, so
   the cause is repo/account-level, not file content. Ruled out:
   Actions disabled (API: enabled, all actions allowed), invalid
   `actions/checkout@v5` (tag exists), `on:` boolean parsing (quoted in
-  `9e94ab0`, still failed). **Confirmed 2026-12-23** as a private-repo
-  gate, not file content: a fresh run on PR #1 (`51198424228`) failed at
-  startup in 0 s, while the same account's **public** `agentic-harness`
-  repo executed five jobs at 23:26 the same day (`51197479583`). The
-  billing API still needs `user` scope, so the exact reason string is
-  unread; free private-repo minutes are exhausted or blocked.
+  `9e94ab0`, still failed). **Confirmed 2026-12-23** as an account-level gate, not file content: a run
+  started by a push died in 0 s with no jobs created, while another repository
+  on the same account ran jobs normally that day. A public repository can be
+  held by the same lock, so a green run is the proof — never the report.
   **Decision, no payment required:** CI is local. `bash scripts/install-hooks.sh`
   sets `core.hooksPath=.githooks`, and `.githooks/pre-push` runs the declared
   check before any push. Hosted Actions returns for a public repo (or a paid plan) — but a repo that

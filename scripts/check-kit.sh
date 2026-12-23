@@ -198,7 +198,10 @@ got=0
 AGENT_CMD="bash $tmp/fx/complete.sh" \
   bash "$tmp/fx/factory/bin/explore.sh" "$tmp/fx/factory/tickets/good.md" >/dev/null 2>&1 || got=$?
 [ "$got" -eq 0 ] || { echo "FAIL explore: complete reply exit=$got want=0"; fail=1; }
-grep -q '1\. \`npm test\`' "$tmp/fx/factory/specs/good.md" \
+# -F, not a regex: a backtick is not a portable BRE escape (GNU grep documents
+# "stray \" behaviour as unspecified), and this fixture must mean the same thing
+# on ubuntu-latest as it does here.
+grep -qF '1. `npm test`' "$tmp/fx/factory/specs/good.md" \
   || { echo "FAIL explore: spec content missing"; fail=1; }
 last=$(ls "$tmp/fx/factory/runs"/*.md | tail -1)
 grep -q 'spec:\*\* factory/specs/good.md' "$last" \
@@ -589,7 +592,7 @@ if [ -f scripts/export-public.sh ]; then
     > "$tmp/exp/clean.log" 2>&1 || got=$?
   [ "$got" -eq 0 ] \
     || { echo "FAIL export[clean]: a clean working copy was refused:"; tail -n 6 "$tmp/exp/clean.log"; fail=1; }
-  for want in README.md PLAYBOOK.md kit/CLAUDE.md factory/bin/land.sh \
+  for want in README.md LICENSE LICENSE-CONTENT PLAYBOOK.md kit/CLAUDE.md factory/bin/land.sh \
               factory/prompts/explore.md scripts/check-kit.sh .github/workflows/check-kit.yml; do
     [ -e "$tmp/exp/out/$want" ] || { echo "FAIL export[clean]: $want is missing from the staged tree"; fail=1; }
   done
@@ -609,7 +612,15 @@ if [ -f scripts/export-public.sh ]; then
   # The published tree must pass its own check *inside a git checkout*, which is
   # what a clone and the CI workspace are. Without this, a rule that rejects
   # .git is invisible here: the staged tree is checked before it is a repo.
-  git -C "$tmp/exp/out" init -q 2>/dev/null || true
+  # Under the pre-push hook git exports GIT_DIR for the repo being pushed, and a
+  # bare `git init` then retargets *this* checkout instead of the fixture (the
+  # 2026-12-23 incident: it set core.bare=true on the real repo). The unsets are
+  # the rule; the assertion after is how the next regression of this shape is
+  # caught rather than lived with.
+  ( cd "$tmp/exp/out" && env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+      -u GIT_PREFIX -u GIT_COMMON_DIR git init -q ) 2>/dev/null || true
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || { echo "FAIL fixture: this checkout is no longer a git work tree"; fail=1; }
   got=0
   ( cd "$tmp/exp/out" && bash scripts/check-kit.sh ) > "$tmp/exp/published.log" 2>&1 || got=$?
   [ "$got" -eq 0 ] \
@@ -630,7 +641,7 @@ if [ -f scripts/export-public.sh ]; then
 else
   # A published tree has a fixed shape, so its guard is an allowlist: anything
   # outside the method is a leak by definition, whatever it happens to contain.
-  allowed_root=" .githooks .github PLAYBOOK.md README.md coding.md factory factory.md kit package.json scripts "
+  allowed_root=" .githooks .github LICENSE LICENSE-CONTENT PLAYBOOK.md README.md coding.md factory factory.md kit package.json scripts "
   # .git is not a leak: every clone and every actions/checkout workspace has one,
   # and failing a tree for containing its own repository would make this check
   # permanently red exactly where it is supposed to protect.

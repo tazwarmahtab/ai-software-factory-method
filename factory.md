@@ -100,9 +100,8 @@ needs judgement escalates to `needs-human` and stops.
 - **Nothing, for the free path.** Hooks install with
   `bash scripts/install-hooks.sh`; Capy review is already on for this repo.
 - **Optional, if you want hosted CI back:** publish the method (Actions and
-  branch protection are free and unlimited for public repos; the same account's
-  public `agentic-harness` ran five jobs today, while a private repo fails at
-  startup in 0 s). Do not publish a repo that also holds client records —
+  branch protection are free for public repos; a private repo on this plan fails
+  at startup in 0 s). Do not publish a repo that also holds client records —
   export the method to its own repo, as this one does.
 - **Optional, cloud runners:** any paid plan starts cloud machines and removes
   the "Mac must be awake" limit. Lite is $20/month; the $1 first-week intro
