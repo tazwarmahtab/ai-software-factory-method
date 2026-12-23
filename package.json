@@ -1,0 +1,9 @@
+{
+  "name": "ai-software-factory-playbook",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Software-factory playbook + extracted kit. Docs/kit repo; checks validate kit payloads parse.",
+  "scripts": {
+    "test": "bash scripts/check-kit.sh"
+  }
+}

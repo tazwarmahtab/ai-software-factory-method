@@ -1,0 +1,41 @@
+#!/bin/bash
+# pre-push — run this repo's declared check before anything leaves the machine.
+#
+# The free stand-in for CI: GitHub Actions cannot run on this private repo
+# (PLAYBOOK §7), so the check runs here instead, on every push.
+#
+# Enabled by `bash scripts/install-hooks.sh` (git config core.hooksPath .githooks).
+# Bypass a single push with `git push --no-verify`; never bypass a red check.
+#
+# Git passes the remote name and URL as arguments; they are ignored. The check
+# directory is PRE_PUSH_DIR (default: the working tree), so tests can point the
+# hook at a fixture instead of the repo.
+
+if [ "${PRE_PUSH_DRY_RUN:-0}" = "1" ]; then
+    echo "pre-push: would run the declared check"
+    exit 0
+fi
+
+cd "${PRE_PUSH_DIR:-$PWD}" 2>/dev/null || { echo "pre-push: cannot enter ${PRE_PUSH_DIR:-$PWD}" >&2; exit 1; }
+
+if [ -f package.json ] && grep -q '"test"[[:space:]]*:' package.json; then
+    CHECK="npm test --silent"
+elif [ -f Makefile ] && grep -qE '^check:' Makefile; then
+    CHECK="make check"
+elif [ -f Cargo.toml ]; then
+    CHECK="cargo test --quiet"
+elif [ -f go.mod ]; then
+    CHECK="go test ./..."
+else
+    # Fail closed, like the Stop-hook gate: a repo that cannot be checked is not
+    # a repo whose pushes are proven. Declare a check or push with --no-verify.
+    echo "pre-push: no declared check in $PWD; blocking push" >&2
+    echo "Declare one (package.json test script, Makefile check, Cargo.toml, go.mod) or use --no-verify." >&2
+    exit 1
+fi
+
+echo "pre-push: $CHECK"
+if ! bash -c "$CHECK"; then
+    echo "pre-push: declared check failed — nothing pushed. Fix the code, not the check." >&2
+    exit 1
+fi

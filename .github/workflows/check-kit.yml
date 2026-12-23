@@ -1,0 +1,23 @@
+name: Check kit payloads
+
+# Declared check for this repo (package.json -> scripts/check-kit.sh):
+# every extracted kit shell/JSON/YAML payload must still parse.
+# Repo-local workflow - not part of the verbatim kit/ extraction.
+
+"on":
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  check-kit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install PyYAML (so kit YAML is checked, not skipped)
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Run declared checks
+        run: npm test
