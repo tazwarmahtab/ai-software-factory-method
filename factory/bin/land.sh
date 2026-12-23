@@ -193,12 +193,16 @@ git -C "$ROOT" merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA" 2>/dev/null \
 #   * `.npmrc`, which can change what npm runs (`script-shell`);
 #   * `node_modules/`, because npm puts `node_modules/.bin` on the PATH of every
 #     script it runs -- a committed `node_modules/.bin/bash` shadows the real one
-#     without touching package.json at all.
+#     without touching package.json at all;
+#   * `.github/workflows/`, because when a hosted run is the authority (3d), the
+#     thing being trusted is this workflow's definition. A PR that replaced the
+#     check step with `exit 0` and left package.json alone would otherwise be
+#     attested by the run it had just neutered.
 #
 # If that is noisy for a repo, widen it further: the correct failure direction is
 # a human verifying the new check, never a gate attesting a definition it has not
 # read.
-CHECK_DEF_PATHS="${LAND_CHECK_DEF:-scripts/ .npmrc node_modules/}"
+CHECK_DEF_PATHS="${LAND_CHECK_DEF:-scripts/ .npmrc node_modules/ .github/workflows/}"
 
 scripts_json_at() {  # every package.json script, sorted: hooks included
   git -C "$ROOT" show "$1:package.json" 2>/dev/null | python3 -c '
@@ -266,14 +270,19 @@ for context in rules.get("contexts") or []:
 fi
 
 if [ -n "$REQUIRED_CONTEXTS" ]; then
-  CHECKS=$("$GH_BIN" api "repos/$NWO/commits/$HEAD_SHA/check-runs?per_page=100" 2>/dev/null) \
-    || refuse "cannot read the check runs at $HEAD_SHA from $NWO, and $BASE_BRANCH requires them: the hosted check is the authority here"
-  while IFS= read -r context; do
-    [ -n "$context" ] || continue
-    # A run counts only when it is for this sha and finished green. The endpoint
-    # is keyed by sha already; checking head_sha too means a run reported under
-    # another commit can never be read as an attestation of this one.
-    verdict=$(printf '%s' "$CHECKS" | python3 -c '
+  CHECKS=$("$GH_BIN" api "repos/$NWO/commits/$HEAD_SHA/check-runs?per_page=100" 2>/dev/null) || CHECKS=""
+  ALL_GREEN=1
+  UNAVAILABLE=""
+  if [ -z "$CHECKS" ]; then
+    ALL_GREEN=0
+    UNAVAILABLE="the check runs at $HEAD_SHA could not be read"
+  else
+    while IFS= read -r context; do
+      [ -n "$context" ] || continue
+      # <status> <TAB> <conclusion> <TAB> <how many steps actually ran>. A run
+      # for another sha is not this sha's run; a run with no steps never executed
+      # anything, which is not the same thing as failing.
+      verdict=$(printf '%s' "$CHECKS" | python3 -c '
 import json, sys
 name, head = sys.argv[1], sys.argv[2]
 try:
@@ -285,25 +294,40 @@ for run in runs:
         continue
     if run.get("head_sha") and run.get("head_sha") != head:
         continue
-    print("%s/%s" % (run.get("status") or "", run.get("conclusion") or ""))
+    print("%s\t%s\t%d" % (run.get("status") or "", run.get("conclusion") or "",
+                           len(run.get("steps") or [])))
 ' "$context" "$HEAD_SHA" 2>/dev/null | tail -n 1)
-    case "$verdict" in
-      */success)
-        echo "land: hosted check '$context' green at $HEAD_SHA (required by $BASE_BRANCH protection)" ;;
-      "")
-        refuse "required check '$context' has no run at $HEAD_SHA on $NWO; push and let the hosted check finish before landing" ;;
-      *"/"*)
-        refuse "required check '$context' concluded '${verdict#*/}' at $HEAD_SHA (status '${verdict%%/*}'), not success" ;;
-      *)
-        refuse "cannot read the required check '$context' at $HEAD_SHA on $NWO" ;;
-    esac
-  done <<EOF
+      case "$verdict" in
+        "")
+          ALL_GREEN=0
+          UNAVAILABLE="${UNAVAILABLE:+$UNAVAILABLE; }no run for '$context' at $HEAD_SHA" ;;
+        *$'\t'success$'\t'*)
+          echo "land: hosted check '$context' green at $HEAD_SHA (required by $BASE_BRANCH protection)" ;;
+        *$'\t'*$'\t'0)
+          # The job never ran: a billing lock, a cancelled queue entry, a run
+          # still waiting for a runner. That says nothing about this tree, so it
+          # cannot be read as green and it cannot be read as red.
+          ALL_GREEN=0
+          UNAVAILABLE="${UNAVAILABLE:+$UNAVAILABLE; }'$context' produced no result at $HEAD_SHA (status '${verdict%%$'\t'*}', no steps ran)" ;;
+        *)
+          # It ran, and it did not pass. Full stop: no local run overrides a
+          # hosted verdict on the same sha.
+          exec_conclusion=${verdict#*$'\t'}
+          exec_conclusion=${exec_conclusion%%$'\t'*}
+          refuse "required check '$context' concluded '$exec_conclusion' at $HEAD_SHA after running; not success" ;;
+      esac
+    done <<EOF
 $REQUIRED_CONTEXTS
 EOF
-  SERVER_AUTHORITY=1
-  CHECK_TAIL="not run locally: $NWO ran it at $HEAD_SHA"
-else
-  echo "land: no required status checks on $BASE_BRANCH${NWO:+ at $NWO}; the declared check runs here instead"
+  fi
+  if [ "$ALL_GREEN" = "1" ]; then
+    SERVER_AUTHORITY=1
+  else
+    # Degrade honestly: say the hosted check could not attest, then do the work
+    # here and record which authority the merge actually rested on.
+    FALLBACK_REASON=$UNAVAILABLE
+    echo "land: the hosted check cannot attest ($UNAVAILABLE); running the declared check here instead"
+  fi
 fi
 
 # --- 3c. the declared check, fresh, at the head sha ------------------------
@@ -424,7 +448,16 @@ attesting_record() {
   return 1
 }
 
-if ! ATTESTED=$(attesting_record "$HEAD_SHA"); then
+if [ "$SERVER_AUTHORITY" = "1" ]; then
+  # The hosted run at the exact head sha *is* the attestation here: it is the
+  # evidence a merge decision needs, produced by the system that will enforce
+  # it. A factory/runs record is this working copy's substitute for that, kept
+  # where no server can attest the check; requiring one as well would make the
+  # published layout unlandable (the export strips live records, and the public
+  # check refuses to let a PR add one).
+  ATTESTED="(hosted check run at $HEAD_SHA on $NWO)"$'\t'"$HEAD_SHA"
+  echo "land: attestation is the hosted check run at $HEAD_SHA, not a factory/runs record"
+elif ! ATTESTED=$(attesting_record "$HEAD_SHA"); then
   # Print each attesting block's check name, not just PASS: a record that was
   # skipped because it named another check has to be visible as such.
   seen=$(awk -F'\t' '{print $2 " (" $4 ", check: " ($3 == "" ? "none" : $3) ")"}' "$BLOCKS" 2>/dev/null | sort -u | tr '\n' ' ')
@@ -460,6 +493,11 @@ mkdir -p "$RUNS"
     echo "- **checks:** \`$DECLARED_CHECK\` at $HEAD_SHA, run by the hosted workflow"
     echo "  on $NWO because $BASE_BRANCH requires it; this gate read that conclusion"
     echo "  instead of re-running the check. Run tail:"
+  elif [ -n "${FALLBACK_REASON:-}" ]; then
+    echo "- **checks:** \`$DECLARED_CHECK\` at $HEAD_SHA, run by this script in a"
+    echo "  worktree detached at that sha, because the hosted check could not attest"
+    echo "  it ($FALLBACK_REASON). The merge rests on the local run, not on the"
+    echo "  hosted one. Tail, pasted:"
   else
     echo "- **checks:** \`$DECLARED_CHECK\` at $HEAD_SHA, run by this script in a"
     echo "  worktree detached at that sha. Tail, pasted:"

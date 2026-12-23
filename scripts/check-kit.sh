@@ -304,6 +304,18 @@ land() {
       LAND_GH="$GATE/gh" bash "$LAND" "$@" )
 }
 
+# A protected base branch declares required status checks and GitHub itself
+# refuses a merge without them, so that run is the authority and the gate must
+# read it instead of spending a local run. The canary in the fixture's check
+# records which one happened.
+PROTECTED='{"required_status_checks":{"contexts":["check-kit"],"strict":true},"enforce_admins":{"enabled":true}}'
+server_checks() {  # <conclusion> [steps-ran: 0|1] [name] [sha]
+  local steps='[]'
+  [ "${2:-1}" != "0" ] && steps='[{"number":1,"name":"run","status":"completed","conclusion":"success"}]'
+  printf '{"total_count":1,"check_runs":[{"name":"%s","status":"completed","conclusion":"%s","head_sha":"%s","steps":%s}]}' \
+    "${3:-check-kit}" "$1" "${4:-$(land_git rev-parse HEAD)}" "$steps"
+}
+
 land_refuses() {  # <fixture> <reason fragment> [land args...]
   local name=$1 want=$2 out
   shift 2
@@ -333,7 +345,9 @@ isolated_git git clone -q "$GATE/origin.git" "$GATE/pr" 2>/dev/null
 LAND_PKG=$(printf '{"name":"land-fixture","scripts":{"test":"sh -c %s"}}' \
   "'touch $GATE/local-ran; test ! -f RED || exit 1; if [ -f MOVE ]; then git -c user.email=a@b -c user.name=t -C $GATE/pr commit -q --allow-empty -m move && git -C $GATE/pr push -q origin HEAD:refs/heads/master; fi; exit 0'")
 printf '%s\n' "$LAND_PKG" > "$GATE/pr/package.json"
-mkdir -p "$GATE/pr/factory/runs"
+mkdir -p "$GATE/pr/factory/runs" "$GATE/pr/.github/workflows"
+printf 'jobs:\n  check-kit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n' \
+  > "$GATE/pr/.github/workflows/check-kit.yml"
 : > "$GATE/pr/factory/runs/.gitkeep"
 land_git add -A && land_commit base
 land_git push -q origin HEAD:refs/heads/master
@@ -344,6 +358,16 @@ land_git push -q origin HEAD:refs/pull/7/head
 
 # No run record at all: the check can be green and the gate still refuses.
 land_refuses missing-record "no green run record" 7 --dry-run
+
+# The same tree, with the check hosted and required by the base branch: the run
+# at the head sha is the attestation, so no factory/runs record is needed. The
+# published layout keeps no live records and its check refuses to let a PR add
+# one, so demanding both would make that tree unlandable.
+rm -f "$GATE/local-ran"
+out=$(STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks success)" land 7 --dry-run 2>&1) \
+  || { echo "FAIL land[server-no-record]: a hosted green check with no record was refused: $(printf '%s' "$out" | tail -n 1)"; fail=1; }
+[ ! -f "$GATE/local-ran" ] \
+  || { echo "FAIL land[server-no-record]: re-ran the check locally under a hosted authority"; fail=1; }
 
 # A record for an older tree, with code changed since: not an attestation for
 # this head, and the diff outside factory/runs/ is what disqualifies it.
@@ -374,15 +398,6 @@ printf '%s\n' "$out" | grep -q -- "--match-head-commit $CLEAN_HEAD --merge" \
 [ ! -s "$GATE/merge.log" ] || { echo "FAIL land[dry-run-merge]: dry run executed gh pr merge"; fail=1; }
 
 # --- Who ran the check: the hosted run, when the base requires one ----------
-# A protected base branch declares required status checks and GitHub itself
-# refuses a merge without them, so that run is the authority and the gate must
-# read it instead of spending a local run. The canary in the fixture's check
-# records which one happened.
-PROTECTED='{"required_status_checks":{"contexts":["check-kit"],"strict":true},"enforce_admins":{"enabled":true}}'
-server_checks() {  # <conclusion> [name] [sha]
-  printf '{"total_count":1,"check_runs":[{"name":"%s","status":"completed","conclusion":"%s","head_sha":"%s"}]}' \
-    "${2:-check-kit}" "$1" "${3:-$(land_git rev-parse HEAD)}"
-}
 
 # No protection is the private repo's state: the local run must still happen.
 rm -f "$GATE/local-ran"
@@ -402,15 +417,36 @@ printf '%s\n' "$out" | grep -q -- "--match-head-commit $CLEAN_HEAD --merge" \
 STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks failure)" \
   land_refuses server-red "concluded 'failure'" 7 --dry-run
 
-# A run that exists but belongs to another sha is not an attestation of this one.
+# A run that exists but belongs to another sha is not this sha's run: the gate
+# must fall back to the local run rather than read it as green.
 ZERO_SHA=0000000000000000000000000000000000000000
-STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks success check-kit "$ZERO_SHA")" \
-  land_refuses server-stale-sha "has no run at $CLEAN_HEAD" 7 --dry-run
+rm -f "$GATE/local-ran"
+out=$(STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks success 1 check-kit "$ZERO_SHA")" \
+  land 7 --dry-run 2>&1) \
+  || { echo "FAIL land[server-stale-sha]: refused instead of falling back: $(printf '%s' "$out" | tail -n 1)"; fail=1; }
+printf '%s\n' "$out" | grep -q 'cannot attest' \
+  || { echo "FAIL land[server-stale-sha]: a run for another sha was not named as unavailable"; fail=1; }
+[ -f "$GATE/local-ran" ] \
+  || { echo "FAIL land[server-stale-sha]: read another sha's run as this one's"; fail=1; }
 
-# A protected base whose required check has not reported yet: refuse, do not run
-# the check locally and pretend it stands in for the required one.
-STUB_PROTECTION="$PROTECTED" STUB_CHECKS='{"total_count":0,"check_runs":[]}' \
-  land_refuses server-no-run "has no run at $CLEAN_HEAD" 7 --dry-run
+# No run at all for the required check: unavailable, so the local run attests.
+rm -f "$GATE/local-ran"
+out=$(STUB_PROTECTION="$PROTECTED" STUB_CHECKS='{"total_count":0,"check_runs":[]}' \
+  land 7 --dry-run 2>&1) \
+  || { echo "FAIL land[server-no-run]: refused instead of falling back: $(printf '%s' "$out" | tail -n 1)"; fail=1; }
+[ -f "$GATE/local-ran" ] \
+  || { echo "FAIL land[server-no-run]: no hosted run, and no local run either"; fail=1; }
+printf '%s\n' "$out" | grep -q 'no run for' \
+  || { echo "FAIL land[server-no-run]: the refusal-ish message did not name the missing run"; fail=1; }
+
+# A job that never started is not a failing test. This is the billing-lock shape:
+# status completed, conclusion failure, zero steps -- and the local run must
+# carry the merge, not a red hosted verdict.
+rm -f "$GATE/local-ran"
+out=$(STUB_PROTECTION="$PROTECTED" STUB_CHECKS="$(server_checks failure 0)" land 7 --dry-run 2>&1) \
+  || { echo "FAIL land[server-never-started]: a job that never started was treated as a red check: $(printf '%s' "$out" | tail -n 1)"; fail=1; }
+[ -f "$GATE/local-ran" ] \
+  || { echo "FAIL land[server-never-started]: no local attestation after an unstarted hosted run"; fail=1; }
 
 rm -f "$GATE/local-ran"
 land 7 >/dev/null 2>&1 || { echo "FAIL land[merge-command]: a landable PR was refused"; fail=1; }
@@ -454,6 +490,18 @@ land_refuses pretest-changed "check definition changed" 7 --dry-run
 rm -f "$GATE/pr/RED"
 printf '%s\n' "$LAND_PKG" > "$GATE/pr/package.json"
 land_git add -A && land_commit "definition restored, before the shadow fixture"
+
+# The hosted workflow is what a hosted run executes, so replacing its steps
+# while leaving package.json alone is the same attack one layer out: the gate
+# would read a green conclusion produced by a job the PR had just neutered.
+printf 'jobs:\n  check-kit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "true"\n' \
+  > "$GATE/pr/.github/workflows/check-kit.yml"
+land_git add -A && land_commit "workflow replaced with a no-op"
+land_git push -q origin HEAD:refs/pull/7/head
+land_refuses workflow-changed "check definition changed" 7 --dry-run
+printf 'jobs:\n  check-kit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n' \
+  > "$GATE/pr/.github/workflows/check-kit.yml"
+land_git add -A && land_commit "workflow restored"
 
 # npm puts node_modules/.bin on the PATH of every script it runs, so a committed
 # binary there shadows the command the check calls -- nothing in package.json
@@ -520,6 +568,15 @@ if [ -f scripts/export-public.sh ]; then
             "$tmp/exp/out"/factory/runs/*.md 2>/dev/null | grep -vE '/(TEMPLATE|README)\.md$' || true)
   [ -z "$live" ] || { echo "FAIL export[clean]: live records were staged: $(printf '%s' "$live" | tr '\n' ' ')"; fail=1; }
 
+  # --out is a recursive write, so the checkout it exports from is not an
+  # acceptable target: the guard has to refuse before anything is emptied.
+  got=0
+  EXPORT_SKIP_TEST=1 bash scripts/export-public.sh --out "$PWD" \
+    > "$tmp/exp/out-guard.log" 2>&1 || got=$?
+  [ "$got" -ne 0 ] || { echo "FAIL export[out-guard]: --out accepted the checkout itself"; fail=1; }
+  { [ -f package.json ] && [ -f scripts/export-public.sh ]; } \
+    || { echo "FAIL export[out-guard]: the working copy was emptied"; fail=1; }
+
   # A private name anywhere in the tree stops the export before it stages. The
   # probe is assembled from parts because this file is published too: the test
   # data must not be the token the export refuses.
@@ -532,11 +589,30 @@ if [ -f scripts/export-public.sh ]; then
   [ "$got" -ne 0 ] || { echo "FAIL export[leak]: a tree carrying a private name was published"; fail=1; }
   grep -q 'LEAK' "$tmp/exp/leak.log" || { echo "FAIL export[leak]: the refusal did not name the leak"; fail=1; }
 else
+  # A published tree has a fixed shape, so its guard is an allowlist: anything
+  # outside the method is a leak by definition, whatever it happens to contain.
+  allowed_root=" .githooks .github PLAYBOOK.md README.md coding.md factory factory.md kit package.json scripts "
+  for entry in $(ls -A); do
+    case "$allowed_root" in *" $entry "*) ;; *) echo "FAIL public: $entry is not part of the published method"; fail=1 ;; esac
+  done
+  allowed_factory=" README.md bin prompts runs specs tickets "
+  for entry in factory/*; do
+    case "$allowed_factory" in *" ${entry#factory/} "*) ;; *) echo "FAIL public: $entry is not part of the published method"; fail=1 ;; esac
+  done
   for dir in factory/tickets factory/specs factory/runs; do
     extra=$(ls "$dir" 2>/dev/null | grep -vE '^(TEMPLATE\.md|\.gitkeep)$' || true)
     [ -z "$extra" ] || { echo "FAIL public: $dir carries more than its template: $extra"; fail=1; }
   done
   [ -f README.md ] || { echo "FAIL public: no README.md in the published tree"; fail=1; }
+  # The export's content scanner is not in this tree, so the credential half of
+  # the boundary is asserted here too. These patterns do not match themselves.
+  if grep -rInE 'gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY' \
+       --exclude-dir=.git . >/dev/null 2>&1; then
+    echo "FAIL public: a credential-looking string is in the published tree:"; \
+      grep -rInE 'gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY' \
+        --exclude-dir=.git . | head -n 3
+    fail=1
+  fi
 fi
 
 python3 - <<'PY' || fail=1
